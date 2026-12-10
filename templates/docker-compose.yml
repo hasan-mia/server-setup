@@ -1,0 +1,42 @@
+# Save in your APP repo root as: docker-compose.yml
+# The workflow copies it to ~/apps/<name>/ on the server and runs
+# docker-deploy, which sets IMAGE (never hardcode the tag here).
+# Runtime secrets live in ~/apps/<name>/.env on the server, not in git.
+
+services:
+  app:
+    image: ${IMAGE:?IMAGE is set by docker-deploy}
+    container_name: myapp
+    restart: unless-stopped
+    env_file: .env
+
+    # --- Networking -------------------------------------------------
+    # PostgreSQL / Redis / MySQL on this server only listen on 127.0.0.1,
+    # so "host" networking is the simplest way for the app to reach them.
+    # The app listens on $PORT from .env; UFW still blocks it from outside.
+    network_mode: host
+    #
+    # Alternative (isolated bridge network). Then the DBs must listen on the
+    # docker bridge too, and DATABASE_URL must use host.docker.internal:
+    # network_mode: bridge  (remove the line above)
+    # ports:
+    #   - "127.0.0.1:3000:3000"      # NEVER "3000:3000": Docker bypasses ufw
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
+
+    healthcheck:
+      # busybox wget exists in node:alpine; change /health to your endpoint
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:$${PORT:-3000}/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+    mem_limit: 1g
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

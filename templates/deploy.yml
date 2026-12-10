@@ -1,0 +1,103 @@
+# Save in your APP repo as: .github/workflows/deploy.yml
+#
+# Required GitHub secrets (Repo -> Settings -> Secrets and variables -> Actions):
+#   SERVER_HOST      = your server IP
+#   SERVER_USER      = deploy user on the server (not root)
+#   SSH_PRIVATE_KEY  = private key whose public key is in that user's ~/.ssh/authorized_keys
+#
+# Requirements in your app repo:
+#   - "packageManager": "pnpm@x.y.z" in package.json (used by pnpm/action-setup)
+#   - ecosystem.config.js with an app named like PM2_NAME below (see templates/ecosystem.config.js)
+#   - first-time server setup done with:  bash init-app.sh <name> <repo-ssh-url>
+#   - an HTTP URL the server can curl to confirm the app is healthy (ideally /health)
+#
+# Flow: lint/test/build on GitHub -> deploy over SSH -> health check -> auto rollback if it fails
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  APP_DIR: apps/myapp                  # folder on the server, relative to the deploy user's home
+  PM2_NAME: myapp                      # app name inside ecosystem.config.js
+  HEALTH_URL: http://127.0.0.1:3000/   # checked from the server after deploy
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run --if-present lint
+      - run: pnpm run --if-present test
+      - run: pnpm run --if-present build
+
+  deploy:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy (health check + auto rollback)
+        env:
+          SSH_TARGET: ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}
+        run: |
+          ssh "$SSH_TARGET" \
+            "APP_DIR='$APP_DIR' PM2_NAME='$PM2_NAME' HEALTH_URL='$HEALTH_URL' bash -s" <<'REMOTE'
+          set -e
+          export NVM_DIR="$HOME/.nvm"
+          . "$NVM_DIR/nvm.sh"
+          cd "$HOME/$APP_DIR"
+
+          PREV=$(git rev-parse HEAD)
+          echo "Current commit: $PREV"
+
+          deploy_current() {
+            pnpm install --frozen-lockfile \
+              && pnpm run --if-present build \
+              && pm2 startOrReload ecosystem.config.js --only "$PM2_NAME" --update-env
+          }
+
+          healthy() {
+            for i in $(seq 1 30); do
+              if curl -fsS -o /dev/null --max-time 3 "$HEALTH_URL"; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+
+          git fetch origin main
+          git reset --hard origin/main
+
+          if deploy_current && healthy; then
+            pm2 save
+            echo "Deploy OK: $(git rev-parse --short HEAD)"
+          else
+            echo "Deploy FAILED -> rolling back to $PREV"
+            git reset --hard "$PREV"
+            deploy_current || true
+            exit 1
+          fi
+          REMOTE

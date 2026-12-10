@@ -1,0 +1,113 @@
+# Save in your APP repo as: .github/workflows/deploy.yml   (use this OR the pm2 one, not both)
+#
+# Required GitHub secrets (Repo -> Settings -> Secrets and variables -> Actions):
+#   SERVER_HOST      = your server IP
+#   SERVER_USER      = deploy user on the server (in the docker group, not root)
+#   SSH_PRIVATE_KEY  = private key whose public key is in that user's ~/.ssh/authorized_keys
+# (No registry secret needed: the built-in GITHUB_TOKEN pushes to ghcr.io.)
+#
+# Server prerequisites:  docker/setup-docker.sh  and  docker/init-docker-app.sh <name>
+# Repo prerequisites:    Dockerfile, docker-compose.yml, .dockerignore (see templates/)
+#
+# Flow: lint/test -> build image on GitHub -> push to ghcr.io (tag = commit SHA)
+#       -> SSH: pull + start new container -> wait for healthy -> auto rollback if not
+
+name: Deploy (Docker)
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  APP_DIR: apps/myapp                      # folder on the server, relative to the deploy user's home
+  HEALTH_URL: http://127.0.0.1:3000/health # checked from the server after deploy
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run --if-present lint
+      - run: pnpm run --if-present test
+
+  build:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image name (must be lowercase)
+        id: meta
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.image }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      SSH_TARGET: ${{ secrets.SERVER_USER }}@${{ secrets.SERVER_HOST }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+
+      - name: Copy compose file
+        run: scp docker-compose.yml "$SSH_TARGET:$APP_DIR/docker-compose.yml"
+
+      - name: Registry login on server (short-lived token)
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | ssh "$SSH_TARGET" "docker login ghcr.io -u '$GH_ACTOR' --password-stdin"
+
+      - name: Deploy (health check + auto rollback)
+        run: ssh "$SSH_TARGET" "docker-deploy '$APP_DIR' '$IMAGE' '$HEALTH_URL'"
+
+      - name: Registry logout on server
+        if: always()
+        run: ssh "$SSH_TARGET" "docker logout ghcr.io" || true
