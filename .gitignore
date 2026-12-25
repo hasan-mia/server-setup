@@ -7,3 +7,6 @@ deploy_key*
 .DS_Store
 config.bat
 node_modules
+
+.env
+.env.*
