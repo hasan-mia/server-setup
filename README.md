@@ -26,6 +26,7 @@ Then add `harden-server.sh`, `backup.sh install-cron`, `monitor.sh install-cron`
 | Script | Purpose |
 |---|---|
 | `setup-server.sh` | Modular installer. `--only a,b` / `--skip a,b` / `--all` / `--list`, or an interactive menu. Components: `swap node postgres redis mysql nginx firewall`. DB memory tuning is derived from your RAM. |
+| `setup-wireguard.sh` | Optional WireGuard VPN for admin access; manage client peers and restrict `/admin` + `/api/admin` to VPN clients |
 | `docker/setup-docker.sh` | Docker Engine + Compose, log rotation, weekly prune, installs `docker-deploy` |
 | `harden-server.sh` | SSH key-only, no root login, fail2ban, auto security updates, pm2 log rotation, Redis password |
 | `create-db.sh` | Creates a Postgres/MySQL database + limited user with a random password |
@@ -137,7 +138,66 @@ with an SSH tunnel, nothing extra is opened on the server:
 
 Or a plain tunnel: `ssh -N -L 3307:127.0.0.1:3306 deploy@SERVER_IP`, then connect to `127.0.0.1:3307`.
 
-## 3d. Domain and email (Microsoft 365, Google Workspace, ...)
+## 3d. WireGuard VPN for admin routes (optional)
+
+Use this when `/admin` and `/api/admin` should be reachable only from approved VPN clients.
+It routes traffic to the server's VPN address (`10.8.0.1`); it is not a full-device VPN.
+Run the server commands as root or with `sudo`:
+
+**1. Install the WireGuard server** (on the VPS):
+```bash
+sudo bash setup-wireguard.sh install
+```
+Save the printed **server public key**. The script uses UDP port `51820` by default and
+opens it in UFW when UFW is installed. If your VPS provider has a cloud firewall/security
+group, allow inbound UDP `51820` there too.
+
+**2. Add your PC as an admin client.** In the WireGuard app on your PC, create a new empty
+tunnel so it generates a key pair. Keep its `PrivateKey` on the PC; copy the `PublicKey`
+into this command on the server:
+```bash
+sudo bash setup-wireguard.sh add laptop <CLIENT_PUBLIC_KEY>
+```
+The command prints the client's VPN address and the server endpoint. Fill in the client
+tunnel with the generated client private key and these values:
+```ini
+[Interface]
+PrivateKey = <CLIENT_PRIVATE_KEY>
+Address = <CLIENT_VPN_IP>/32
+
+[Peer]
+PublicKey = <SERVER_PUBLIC_KEY>
+Endpoint = <SERVER_PUBLIC_IP>:51820
+AllowedIPs = 10.8.0.1/32
+PersistentKeepalive = 25
+```
+Replace placeholders with the values from the WireGuard app, the `add` output, and the
+`install` output. Activate the tunnel. `AllowedIPs` sends only traffic for the server's
+VPN address through WireGuard.
+
+**3. Map the site domain to the VPN address on that PC** so the browser reaches Nginx
+through the tunnel. Add this line to the PC's hosts file, using your real domain:
+```text
+10.8.0.1  example.com
+```
+Then restrict admin routes on the server. Use the app port passed to `add-site.sh`:
+```bash
+sudo bash setup-wireguard.sh lock example.com 3000
+```
+The public site remains available; requests to `/admin` and `/api/admin` are allowed only
+from the VPN subnet. Check peers with `sudo bash setup-wireguard.sh list` and connection
+handshakes with `sudo wg show`.
+
+To revoke one PC, run `sudo bash setup-wireguard.sh remove laptop`. To make the admin routes
+public again, run `sudo bash setup-wireguard.sh unlock example.com`. If you rerun
+`add-site.sh` for this domain, run `lock` again afterward because `add-site.sh` rewrites
+the Nginx site config.
+
+Optional environment overrides: `WG_PORT=51821` changes the server UDP port when installing;
+pass the same port in the client `Endpoint`. `SERVER_IP=x.x.x.x` can be set on the `add`
+command if the server's public IP cannot be detected automatically.
+
+## 3e. Domain and email (Microsoft 365, Google Workspace, ...)
 
 Keep email with your mail provider, do not run a mail server on the VPS. When moving a
 website, change only the **A records** (`@`, `www`). Never touch `MX`, SPF/DKIM `TXT`/`CNAME`
